@@ -1,0 +1,134 @@
+# ============================================================================
+# MedAgent Pro -- local/dev stack
+#
+#   docker compose up -d                     # core stack, uses HOST Ollama
+#   docker compose --profile with-ollama up  # also run Ollama in a container
+#
+# Ollama is opt-in because a host install already holds the pulled model;
+# containerising it by default would force a multi-GB re-download into a
+# fresh volume. The backend reaches the host instance via
+# `host.docker.internal`, which Docker Desktop maps automatically.
+# ============================================================================
+
+name: medagent-pro
+
+services:
+  qdrant:
+    # Keep in lockstep with `qdrant-client` in backend/pyproject.toml -- the
+    # client refuses more than one minor version of skew.
+    image: qdrant/qdrant:v1.18.3
+    container_name: medagent-qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333"   # HTTP / dashboard
+      - "6334:6334"   # gRPC
+    volumes:
+      - qdrant_data:/qdrant/storage
+    environment:
+      QDRANT__SERVICE__HTTP_PORT: 6333
+      QDRANT__SERVICE__GRPC_PORT: 6334
+      QDRANT__LOG_LEVEL: INFO
+    healthcheck:
+      # Qdrant images ship without curl/wget, so probe from Python-free bash
+      # using the built-in TCP redirection trick.
+      test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/localhost/6333' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: medagent-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: medagent-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: medagent
+      POSTGRES_PASSWORD: medagent
+      POSTGRES_DB: medagent
+      # Speeds up local restarts; do not use in production.
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U medagent -d medagent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ---------------------------------------------------------------- opt-in
+  ollama:
+    image: ollama/ollama:latest
+    container_name: medagent-ollama
+    restart: unless-stopped
+    profiles: ["with-ollama"]
+    ports:
+      - "11435:11434"   # host 11435 to avoid clashing with a host install
+    volumes:
+      - ollama_data:/root/.ollama
+    # Uncomment for NVIDIA GPU passthrough (requires nvidia-container-toolkit).
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: medagent-backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      # Container-internal service addresses override the .env host values.
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: redis://redis:6379/0
+      POSTGRES_URL: postgresql://medagent:medagent@postgres:5432/medagent
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data
+      - hf_cache:/root/.cache/huggingface
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+volumes:
+  qdrant_data:
+  redis_data:
+  postgres_data:
+  ollama_data:
+  hf_cache:

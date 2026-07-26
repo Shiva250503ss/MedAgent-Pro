@@ -1,0 +1,53 @@
+# ---------------------------------------------------------------- secrets
+.env
+.env.local
+*.pem
+*.key
+
+# ------------------------------------------------------------------ python
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# ------------------------------------------------------------------- node
+node_modules/
+.next/
+out/
+.turbo/
+npm-debug.log*
+yarn-error.log*
+
+# ------------------------------------------------------------------- data
+# Vector store / runtime state is regenerable from the corpus.
+data/qdrant/
+data/*.db
+
+# Eval reports are generated artefacts. Commit one deliberately when you want a
+# baseline to compare a fine-tuned model against.
+data/eval_results/
+
+# Source PDFs are kept in-repo so the corpus is reproducible. Drop the
+# negation below if the corpus grows past what git should carry.
+!data/corpus/
+!data/corpus/*.pdf
+
+# ------------------------------------------------------------------ models
+*.gguf
+.cache/
+
+# -------------------------------------------------------------------- IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
