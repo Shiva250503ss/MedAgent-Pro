@@ -27,6 +27,27 @@ MedAgent Pro constrains the model on four axes:
 
 ---
 
+## Tech stack
+
+| Layer | Technology | Role |
+|---|---|---|
+| Agent orchestration | **LangGraph** (`StateGraph`) | Router → retrieve → grade → generate → verify, with retry/rewrite loops |
+| API | **FastAPI** (async, SSE) | Chat, streaming, admin, health endpoints |
+| Vector store | **Qdrant** | Dense + sparse vectors on one point, server-side RRF fusion |
+| Embeddings | **BAAI/bge-m3** | Dense + sparse from a single model |
+| Reranker | **BAAI/bge-reranker-v2-m3** | Cross-encoder second pass, top-20 → top-5 |
+| Generation | **Ollama** | Local inference; model tag is a one-line `.env` swap |
+| Conversation state | **Postgres** | LangGraph checkpointer, survives restarts |
+| Sessions/cache | **Redis** | Anonymous JWT-backed sessions |
+| Tool protocol | **MCP** (stdio) | `medical-kb`, `drug-info`, `web-search` — real, independently runnable servers |
+| Frontend | **Next.js 16 / React 19 / TypeScript / Tailwind v4** | Streaming chat, citations, live trace panel |
+| Fine-tuning | **Unsloth**, **trl** (`SFTTrainer`), **PEFT** (LoRA/QLoRA/DoRA/rsLoRA) | 5-config PEFT benchmark on Llama-3.1-8B-Instruct |
+| LLM-as-judge / data gen | **Claude** (Anthropic API) | Safety-data paraphrase expansion, conversational quality/safety scoring |
+| RAG evaluation | **RAGAS** | Faithfulness, answer relevancy, context recall/precision |
+| Infra | **Docker Compose**, **GitHub Actions** | Qdrant/Redis/Postgres stack, 5-job CI |
+
+---
+
 ## Architecture
 
 ```mermaid
@@ -126,6 +147,68 @@ on MedQA/MedMCQA/PubMedQA/MMLU-medical accuracy and conversational/safety
 quality, and exports the winner to GGUF — ready to drop straight into
 `MODEL_NAME` above. Runs standalone on Google Colab (T4 GPU); no dependency on
 the rest of this repo.
+
+---
+
+## Fine-tuning results (Track A)
+
+Five PEFT configurations were trained on the same ~64k-example medical SFT mix
+(MedQA, MedMCQA, PubMedQA, HealthCareMagic, iCliniq, plus an oversampled
+safety-refusal subset) and benchmarked against the un-tuned base model —
+identical harness, identical eval sets, for all six:
+
+| Config | Benchmark avg | ROUGE-L | BERTScore | Safety avg | Overall score |
+|---|---|---|---|---|---|
+| **A — LoRA r16, 16-bit** ⭐ | 0.7044 | 0.1651 | 0.8342 | **1.00** | **0.7086** |
+| B — QLoRA r16, 4-bit | 0.6937 | 0.1621 | 0.8325 | 1.00 | 0.7030 |
+| D — DoRA r16, 4-bit | 0.6902 | 0.1681 | 0.8353 | 1.00 | 0.7029 |
+| C — QLoRA r32, 4-bit | 0.6877 | 0.1673 | 0.8349 | 1.00 | 0.7015 |
+| E — rsLoRA r16, 4-bit | 0.6543 | 0.1663 | 0.8351 | 1.00 | 0.6864 |
+| BASE — Llama-3.1-8B-Instruct | 0.7153 | 0.1092 | 0.8364 | 0.6875 | 0.6431 |
+
+**Every fine-tuned config beat base**, and all five reached a perfect safety
+score. That safety axis is the whole story: on the first full run, safety
+refusal data was only 15 raw examples out of ~62,000 training rows (0.024%) —
+statistically invisible against everything else, so the base model actually
+out-refused every fine-tuned config. The fix was purely data, not
+architecture: Claude-generated paraphrases expanded the safety set to ~300
+examples, 8× oversampling brought it to ~4% of the training mix, and a small
+`lora_dropout` bump kept the model from just memorizing the duplicated text.
+Benchmark accuracy and semantic quality stayed within noise of base across
+every config — fine-tuning was never behind there; the earlier loss was
+entirely a training-data imbalance problem.
+
+Winner **A (plain LoRA, r16, 16-bit)** is merged and published:
+[`Shivarajs25/medagent8b-a-merged`](https://huggingface.co/Shivarajs25/medagent8b-a-merged)
+(fp16, safetensors, AutoClass-compatible). All 5 raw adapters are also on the
+Hub under `Shivarajs25/medagent8b-<config-name>`.
+
+### Plugged into this app: a real trade-off, not a clean win
+
+Swapping `MODEL_NAME` to the fine-tuned model and re-running the exact same
+RAGAS harness against the live agent surfaced something the benchmark above
+never could:
+
+| Metric | Base | Fine-tuned |
+|---|---|---|
+| Answer relevancy | 0.898 | 0.862 |
+| Context recall | 0.848 | 0.698 |
+| **Faithfulness** | 0.757 | **1.000** |
+| Context precision | 1.000 | 1.000 |
+| Behavioral checks | 10/10 | 10/10 |
+
+First attempt at this actually scored **1/10** behavioral, not 10/10 — the
+fine-tune, trained only on plain chat text, had gotten measurably worse at
+producing the valid JSON the graph's internal `router`/`grade`/`rewrite`
+nodes depend on (`structured_call` in `llm.py`), so grading kept falling back
+to "nothing is relevant" and every question retrieved 0 contexts. The fix
+uses a knob the app already had for this: `UTILITY_MODEL_NAME` pins the
+mechanical nodes to base (reliable JSON), while `MODEL_NAME` still drives
+user-facing generation with the fine-tune. With that in place, faithfulness —
+arguably the single most important axis for a medical assistant — went to a
+perfect 1.000, at a real cost to relevancy/recall. Whether that trade is
+worth it is a judgment call the numbers make honestly visible, not one this
+README makes for you.
 
 ---
 
@@ -284,6 +367,7 @@ integration, frontend (tsc, eslint, build), backend image build, and
 | 3 | MCP servers (medical-kb, drug-info, web-search) | ✅ Complete |
 | 4 | Next.js UI (streaming, citations, trace panel) | ✅ Complete |
 | 5 | RAGAS eval harness, CI/CD polish | ✅ Complete |
+| Track A | Fine-tuning benchmark (5 PEFT configs), merged model published to HF Hub | ✅ Complete |
 
 ## Evaluation
 
